@@ -1,0 +1,345 @@
+s creadas para reiniciar`);
+ if(ko.some(m=>m.status==='played'||m.hg!=null||m.ag!=null))return toast(`${cat}: hay eliminatorias con resultados. No se reinició nada para proteger esos resultados.`);
+ const groupMatches=state.matches.filter(m=>m.phase==='groups'&&teamIds.has(m.home)&&teamIds.has(m.away));
+ if(!groupMatches.length||groupMatches.some(m=>m.status!=='played'))return toast(`${cat}: primero deben estar cargados todos los resultados de grupos`);
+ confirmBox(`Regenerar eliminatorias de ${cat}`,`Se eliminarán ${ko.length} partido(s) eliminatorios sin resultados de ${cat} y se volverán a crear desde la tabla de grupos. Los grupos, resultados de grupos, equipos, pagos y las demás categorías no se modifican. ¿Continuar?`,()=>{
+  state.matches=state.matches.filter(m=>!(m.phase!=='groups'&&(m.category===cat||(teamIds.has(m.home)&&teamIds.has(m.away)))));
+  save();
+  generateNextPhase(cat);
+ });
+}
+function schedulePendingEliminations(){
+ // V77: la programación puede ejecutarse para una categoría sin esperar a que
+ // las demás terminen sus grupos. No se regeneran ni se modifican cruces existentes.
+ const selected=document.getElementById('cScheduleKoCategory')?.value||'__all';
+ const categories=selected==='__all'?[...new Set(state.teams.map(t=>t.category||state.categories[0]||'Libre'))]:[selected];
+ let total=0;const notes=[];
+ for(const cat of categories){
+  const ids=new Set(state.teams.filter(t=>(t.category||state.categories[0]||'Libre')===cat).map(t=>t.id));
+  const groups=state.matches.filter(m=>m.phase==='groups'&&ids.has(m.home)&&ids.has(m.away));
+  if(!groups.length||groups.some(m=>m.status!=='played')){notes.push(`${cat}: faltan partidos de grupos`);continue}
+  let oct=state.matches.filter(m=>m.phase==='octavos'&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away))));
+  let quarters=state.matches.filter(m=>m.phase==='quarters'&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away))));
+  if(oct.length){total+=scheduleNewKnockoutPhase('octavos',cat);if(oct.some(m=>m.status!=='played')){notes.push(`${cat}: octavos programados; faltan resultados para generar cuartos`);continue}}
+  if(quarters.length){total+=scheduleNewKnockoutPhase('quarters',cat);if(quarters.some(m=>m.status!=='played')){notes.push(`${cat}: cuartos programados; faltan resultados para generar semifinales`);continue}}
+  // Avanza solo esta categoría. Si ya hay octavos pendientes, generateNextPhase
+  // no los reemplaza: únicamente puede crear la fase siguiente cuando corresponda.
+  const before=state.matches.length;
+  generateNextPhase(cat);
+  if(state.matches.length>before){
+   const created=state.matches.slice(before);
+   for(const phase of ['octavos','quarters']){
+    if(created.some(m=>m.category===cat&&m.phase===phase))total+=scheduleNewKnockoutPhase(phase,cat);
+   }
+  }
+ }
+ save();renderPage('matches');renderPage('standings');renderPage('dashboard');
+ toast(`${total} partido(s) eliminatorios programados. ${notes.join(' · ')}`.trim());
+}
+function scheduleNewKnockoutPhase(phase,cat){
+ const auto=(phase==='octavos'&&state.config.autoScheduleOctavos!==false)||(phase==='quarters'&&state.config.autoScheduleQuarters!==false);
+ if(!auto)return 0;
+ const ids=new Set(state.teams.filter(t=>(t.category||state.categories[0]||'Libre')===cat).map(t=>t.id));
+ const previousPhase=phase==='octavos'?'groups':(state.matches.some(m=>m.category===cat&&m.phase==='octavos')?'octavos':'groups');
+ const previous=state.matches.filter(m=>m.phase===previousPhase&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away)))&&m.status==='played'&&m.date);
+ if(!previous.length)return 0;
+ const lastDate=previous.map(m=>m.date).sort().slice(-1)[0];
+ const earliestDate=new Date(lastDate+'T12:00:00');earliestDate.setDate(earliestDate.getDate()+2);
+ const earliest=dateYMD(earliestDate);
+ const days=(state.config.days||[]).map(normDay).filter(Boolean),times=(state.config.times||[]).filter(Boolean).slice().sort();
+ const courts=courtSlots();if(!days.length||!times.length||!courts.length)return 0;
+ const weekdayNames=['domingo','lunes','martes','miercoles','jueves','viernes','sabado'],allowed=new Set(days);
+ const pending=state.matches.filter(m=>m.category===cat&&m.phase===phase&&m.status!=='played'&&m.status!=='cancelled'&&(!m.date||!m.time||!m.court));
+ if(!pending.length)return 0;
+ const targetIds=new Set(pending.map(m=>String(m.id))),busyTeamWeek=new Set(),busyCourt=new Set();
+ state.matches.filter(m=>m.date&&m.status!=='cancelled'&&!targetIds.has(String(m.id))).forEach(m=>{const wk=isoWeekKey(m.date);if(m.home!=null)busyTeamWeek.add(`${wk}|${m.home}`);if(m.away!=null)busyTeamWeek.add(`${wk}|${m.away}`);if(m.time&&m.court)busyCourt.add(`${m.date}|${m.time}|${m.court}`)});
+ pending.sort((a,b)=>Number(a.bracketOrder??a.id)-Number(b.bracketOrder??b.id));
+ let count=0,weekStart=mondayOf(earliest),guard=0;
+ // Importante: las eliminatorias pueden extenderse más allá de durationEndDate.
+ // La fecha límite es orientativa; no debe dejar una fase creada sin posibilidad de asignación.
+ while(pending.length&&guard++<520){
+  const weekKey=dateYMD(weekStart),weekEnd=new Date(weekStart);weekEnd.setDate(weekEnd.getDate()+6);const slots=[];
+  for(let d=parseYMD(weekKey);d<=weekEnd;d.setDate(d.getDate()+1)){const date=dateYMD(d);if(date<earliest||!allowed.has(weekdayNames[d.getDay()]))continue;for(const time of times)for(const court of courts){const key=`${date}|${time}|${court}`;if(!busyCourt.has(key))slots.push({date,time,court,key})}}
+  slots.sort((a,b)=>a.date.localeCompare(b.date)||a.time.localeCompare(b.time)||a.court.localeCompare(b.court));
+  for(const slot of slots){if(!pending.length)break;const wk=isoWeekKey(slot.date),idx=pending.findIndex(m=>!busyTeamWeek.has(`${wk}|${m.home}`)&&!busyTeamWeek.has(`${wk}|${m.away}`));if(idx<0)continue;const m=pending.splice(idx,1)[0];Object.assign(m,{date:slot.date,time:slot.time,court:slot.court,autoScheduled:true});busyTeamWeek.add(`${wk}|${m.home}`);busyTeamWeek.add(`${wk}|${m.away}`);busyCourt.add(slot.key);count++}
+  weekStart.setDate(weekStart.getDate()+7);
+ }
+ if(pending.length)console.warn(`V77: ${pending.length} partido(s) de ${cat} ${phase} siguen sin turno: revisá días, horarios y canchas.`);
+ state.matches.sort(compareMatchesChronological);return count;
+}
+
+/* V79: Generar fase también programa automáticamente cruces eliminatorios existentes sin turno. */
+function generateNextPhase(selectedCategory=null){
+ const allCategories=[...new Set(state.teams.map(t=>t.category||state.categories[0]||'Libre'))];
+ const categories=selectedCategory?allCategories.filter(c=>c===selectedCategory):allCategories;
+ if(!state.matches.some(m=>m.phase==='groups'))return toast('Primero realizá el sorteo y generá el fixture de grupos');
+ let added=0,blocked=[];const previousMatchIds=new Set(state.matches.map(m=>String(m.id)));
+ const makeMatch=(phase,cat,home,away,i)=>({id:Date.now()+Math.floor(Math.random()*100000)+i,bracketOrder:i,phase,group:cat,category:cat,round:1,home,away,date:'',time:'',court:'',hg:null,ag:null,status:'scheduled'});
+ const scheduleNewPhase=(phase,cat)=>scheduleNewKnockoutPhase(phase,cat);
+ for(const cat of categories){
+  const ids=new Set(state.teams.filter(t=>(t.category||state.categories[0]||'Libre')===cat).map(t=>t.id));
+  const groupMatches=state.matches.filter(m=>m.phase==='groups'&&ids.has(m.home)&&ids.has(m.away));
+  if(groupMatches.some(m=>m.status!=='played')){blocked.push(`${cat}: faltan partidos de grupos`);continue}
+  const catMatches=state.matches.filter(m=>m.phase!=='groups'&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away))));
+  let oct=catMatches.filter(m=>m.phase==='octavos').sort(compareMatchesChronological);
+  let quarters=catMatches.filter(m=>m.phase==='quarters').sort((a,b)=>Number(a.bracketOrder??a.id)-Number(b.bracketOrder??b.id));
+  let semis=catMatches.filter(m=>m.phase==='semis').sort((a,b)=>Number(a.bracketOrder??a.id)-Number(b.bracketOrder??b.id));
+  let finals=catMatches.filter(m=>m.phase==='final');
+  const groupNames=Object.entries(state.groups).filter(([g,teamIds])=>teamIds.some(id=>ids.has(id))).sort((a,b)=>a[0].localeCompare(b[0]));
+  /* V41: Copa de Plata pausada durante las pruebas para evitar cruces confusos. */
+  const rankedGroups=groupNames.map(([g,teamIds])=>({name:g,ids:teamIds.filter(id=>ids.has(id)),rank:standings().filter(x=>teamIds.includes(x.team.id)&&ids.has(x.team.id)).slice(0,Math.max(1,Number(categorySettings(cat).qualify)||1)).map(x=>x.team.id)}));
+  const qualifiers=rankedGroups.flatMap(g=>g.rank);
+  const allKnockout=oct.length+quarters.length+semis.length+finals.length;
+  if(!allKnockout){
+   if(qualifiers.length===16){const seeds=[];const maxRank=Math.max(...rankedGroups.map(g=>g.rank.length));for(let r=0;r<maxRank;r++)for(const g of rankedGroups)if(g.rank[r]!=null)seeds.push({id:g.rank[r],group:g.name,rank:r+1});const order=[[0,15],[7,8],[3,12],[4,11],[1,14],[6,9],[2,13],[5,10]];const pairs=order.map(([a,b])=>[seeds[a]?.id,seeds[b]?.id]);if(pairs.some(p=>!p[0]||!p[1])){blocked.push(`${cat}: no se pudieron completar los 16 clasificados para octavos`);continue}pairs.forEach((p,i)=>state.matches.push(makeMatch('octavos',cat,p[0],p[1],i)));added+=8;scheduleNewPhase('octavos',cat);continue}
+   if(qualifiers.length===8){const seeds=[];const maxRank=Math.max(...rankedGroups.map(g=>g.rank.length));for(let r=0;r<maxRank;r++)for(const g of rankedGroups)if(g.rank[r]!=null)seeds.push({id:g.rank[r],group:g.name,rank:r+1});const order=[[0,7],[3,4],[1,6],[2,5]];const pairs=order.map(([a,b])=>[seeds[a]?.id,seeds[b]?.id]);if(pairs.some(p=>!p[0]||!p[1])){blocked.push(`${cat}: no se pudieron completar los 8 clasificados para cuartos`);continue}pairs.forEach((p,i)=>state.matches.push(makeMatch('quarters',cat,p[0],p[1],i)));added+=4;scheduleNewPhase('quarters',cat);continue}
+   if(qualifiers.length===4){[[qualifiers[0],qualifiers[3]],[qualifiers[1],qualifiers[2]]].forEach((p,i)=>state.matches.push(makeMatch('semis',cat,p[0],p[1],i)));added+=2;continue}
+   if(qualifiers.length===2){state.matches.push(makeMatch('final',cat,qualifiers[0],qualifiers[1],0));added++;continue}
+   blocked.push(`${cat}: hay ${qualifiers.length} clasificados; el cuadro directo requiere 2, 4, 8 o 16 equipos.`);continue;
+  }
+  if(oct.length){
+   if(oct.some(m=>m.status!=='played')){
+    // V79: si los octavos ya existen pero todavía no tienen resultado,
+    // completar automáticamente solo los que siguen sin fecha/hora/cancha.
+    const scheduledOct=scheduleNewPhase('octavos',cat);
+    if(scheduledOct)added+=0; // No cuenta como fase nueva; se informa en el resumen final.
+    blocked.push(`${cat}: octavos existentes; se programaron los pendientes si había turnos disponibles. Faltan resultados para avanzar.`);
+    continue;
+   }
+   const wins=oct.map(winner);if(wins.some(x=>!x)){blocked.push(`${cat}: definí el ganador de cada octavo; si hubo empate, guardá quién ganó por penales`);continue}
+   const expected=[[wins[0],wins[7]],[wins[1],wins[6]],[wins[2],wins[5]],[wins[3],wins[4]]];
+   const playedQuarter=quarters.some(m=>m.status==='played');
+   const same=quarters.length===4&&expected.every((p,i)=>{const q=quarters[i];return q&&((String(q.home)===String(p[0])&&String(q.away)===String(p[1]))||(String(q.home)===String(p[1])&&String(q.away)===String(p[0])))});
+   if(!same){
+    if(playedQuarter){blocked.push(`${cat}: hay cuartos ya jugados y no coinciden con los ganadores de octavos; no se sobrescribieron resultados. Revisá esos partidos manualmente.`);continue}
+    state.matches=state.matches.filter(m=>!(m.phase==='quarters'&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away)))));
+    expected.forEach((p,i)=>state.matches.push(makeMatch('quarters',cat,p[0],p[1],i)));
+    added+=4;quarters=state.matches.filter(m=>m.phase==='quarters'&&(m.category===cat||(ids.has(m.home)&&ids.has(m.away)))).sort((a,b)=>Number(a.bracketOrder??a.id)-Number(b.bracketOrder??b.id));
+    continue;
+   }
+  }
+  if(quarters.length){
+   if(quarters.some(m=>m.status!=='played')){
+    // V79: al tocar Generar fase, programar los cuartos existentes que sigan
+    // pendientes de fecha, sin alterar cruces ni partidos que ya tengan turno.
+    scheduleNewPhase('quarters',cat);
+    blocked.push(`${cat}: cuartos existentes; se programaron los pendientes si había turnos disponibles. Faltan resultados para avanzar.`);
+    continue;
+   }
+   const wins=quarters.map(winner);if(wins.some(x=>!x)){blocked.push(`${cat}: definí los ganadores de cuartos; si hubo empate, guardá quién ganó por penales`);continue}
+   if(!semis.length){state.matches.push(makeMatch('semis',cat,wins[0],wins[1],0),makeMatch('semis',cat,wins[2],wins[3],1));added+=2;continue}
+  }
+  if(semis.length){
+   if(semis.some(m=>m.status!=='played')){blocked.push(`${cat}: faltan semifinales por jugar`);continue}
+   const wins=semis.map(winner);if(wins.some(x=>!x)){blocked.push(`${cat}: definí los ganadores de semifinal`);continue}
+   if(!finals.length){state.matches.push(makeMatch('final',cat,wins[0],wins[1],0));added++;continue}
+  }
+  if(finals.length)blocked.push(`${cat}: la final ya está creada`);
+ }
+ const phases=['octavos','quarters','semis','final'];
+ if(added)state.phase=phases.find(ph=>state.matches.some(m=>m.phase===ph&&m.status!=='played'))||'final';
+ let scheduled=0;
+ const generatedPhases=[...new Set(state.matches.filter(m=>categories.includes(m.category)&&m.status!=='played'&&!m.date&&!m.time&&!m.court&&((m.phase==='octavos'&&state.config.autoScheduleOctavos!==false)||(m.phase==='quarters'&&state.config.autoScheduleQuarters!==false))).map(m=>m.phase))];
+ for(const ph of generatedPhases){const cats=[...new Set(state.matches.filter(m=>categories.includes(m.category)&&m.phase===ph&&m.status!=='played'&&!m.date&&!m.time&&!m.court).map(m=>m.category))];for(const cat of cats)scheduled+=scheduleNewPhase(ph,cat)}
+ if(added||scheduled){const newPhaseMatches=state.matches.filter(m=>!previousMatchIds.has(String(m.id)));const phaseOrder=['prelim','dieciseisavos','octavos','quarters','semis','final'];const newPhases=[...new Set(newPhaseMatches.map(m=>m.phase).filter(ph=>phaseOrder.includes(ph)))].sort((a,b)=>phaseOrder.indexOf(a)-phaseOrder.indexOf(b));const targetPhase=newPhases[newPhases.length-1]||phaseOrder.find(ph=>state.matches.some(m=>m.phase===ph&&m.status!=='played'&&activeCategoryMatches(m)))||'final';window.matchPhaseFilter=targetPhase;window.matchWeekFilter='all';save();renderPage('standings');renderPage('dashboard');renderPage('matches');window.scrollTo({top:0,behavior:'smooth'});const msg=added?`Se generaron ${added} partido(s) eliminatorios${scheduled?` y se programaron automáticamente ${scheduled}`:''}.`:`Se programaron automáticamente ${scheduled} partido(s) pendientes.`;const cupNotes=categories.some(cat=>categorySettings(cat).cupMode&&categorySettings(cat).cupMode!=='off')?blocked.filter(Boolean).join(' · '):'';toast(cupNotes?`${msg} ${cupNotes}`:msg+' Se abrió automáticamente la fase generada.')}
+ else toast(blocked.join(' · ')||'No hay una fase nueva para generar')
+}
+function winner(m){if(!m||m.status!=='played')return null;if(Number(m.hg)>Number(m.ag))return m.home;if(Number(m.ag)>Number(m.hg))return m.away;if(m.etHg!=null&&m.etAg!=null&&Number(m.etHg)!==Number(m.etAg))return Number(m.etHg)>Number(m.etAg)?m.home:m.away;return String(m.penaltyWinner)===String(m.home)?m.home:String(m.penaltyWinner)===String(m.away)?m.away:null}
+function renderStandings(){const cats=state.activeCategory&&state.activeCategory!=='__all'?[state.activeCategory]:[...new Set(state.teams.map(t=>t.category||state.categories[0]||'Libre'))];const all=standings();const table=(rows)=>`<div class="tablewrap"><table class="table"><tr><th>#</th><th>Equipo</th><th class="num">PJ</th><th class="num">PG</th><th class="num">PE</th><th class="num">PP</th><th class="num">GF</th><th class="num">GC</th><th class="num">DG</th><th class="num">PTS</th></tr>${rows.map((x,i)=>`<tr><td><b>${i+1}</b></td><td><div class="team-row-name">${x.team.logoData?`<img class="team-badge small" src="${x.team.logoData}" alt="">`:`<span class="team-badge small" style="display:grid;place-items:center">⚽</span>`}<b>${esc(x.team.name)}</b></div></td><td class="num">${x.pj}</td><td class="num">${x.pg}</td><td class="num">${x.pe}</td><td class="num">${x.pp}</td><td class="num">${x.gf}</td><td class="num">${x.gc}</td><td class="num">${x.gf-x.gc>0?'+':''}${x.gf-x.gc}</td><td class="num"><b>${x.p}</b></td></tr>`).join('')||'<tr><td colspan="10" class="empty">Sin equipos en este grupo.</td></tr>'}</table></div>`;document.getElementById('standings').innerHTML=`<div class="panel"><div class="toolbar"><div><h3>🏆 Tabla de posiciones por grupo</h3><span class="muted">Cada grupo se ordena por puntos, diferencia de gol y goles a favor. Estas posiciones se usan para armar los cruces eliminatorios.</span></div><div class="actions"><button class="btn green" onclick="shareStandings()">📲 Compartir PDF</button><button class="btn primary" onclick="openPage('public')">🌐 Vista pública</button></div></div>${cats.map(cat=>{const entries=Object.entries(state.groups||{}).filter(([g,ids])=>ids.some(id=>{const t=team(id);return t.id&&((t.category||state.categories[0]||'Libre')===cat)}));if(entries.length)return `<h3 style="margin-top:18px">${esc(cat)}</h3>${entries.map(([g,ids])=>{const rows=all.filter(x=>ids.includes(x.team.id)&&((x.team.category||state.categories[0]||'Libre')===cat));return `<h4 style="margin:14px 0 8px;color:#e3b8ff">${esc(g)}</h4>${table(rows)}`}).join('')}`;return `<h3 style="margin-top:18px">${esc(cat)} · Tabla general</h3>${table(all.filter(x=>(x.team.category||state.categories[0]||'Libre')===cat))}`}).join('')}<div class="notice" style="margin-top:12px">Desempates: puntos, diferencia de gol y goles a favor. Los puestos se calculan dentro de cada grupo, sin mezclar equipos de grupos diferentes.</div></div>`}
+function renderScorers(){const arr=state.players.slice().sort((a,b)=>(b.goals||0)-(a.goals||0));document.getElementById('scorers').innerHTML=`<div class="panel"><div class="toolbar"><h3>🥇 Goleadores</h3><button class="btn" onclick="openPage('players')">Gestionar jugadores</button></div>${arr.length?`<div class="tablewrap"><table class="table"><tr><th>#</th><th>Jugador</th><th>Equipo</th><th>Goles</th></tr>${arr.map((p,i)=>`<tr><td>${i+1}</td><td>${esc(p.name)}</td><td>${esc(team(p.team).name)}</td><td><b>${p.goals||0}</b></td></tr>`).join('')}</table></div>`:'<div class="empty">Agregá jugadores y registrá sus goles.</div>'}</div>`}
+function renderDiscipline(){document.getElementById('discipline').innerHTML=`<div class="panel"><div class="toolbar"><div><h3>🟨 Disciplina</h3><span class="muted">Reglas configurables de amarillas, rojas y suspensiones</span></div><button class="btn primary" onclick="registerCard()">+ Registrar tarjeta</button></div><div class="tablewrap"><table class="table"><tr><th>Jugador</th><th>Equipo</th><th>🟨</th><th>🟥</th><th>Estado</th><th></th></tr>${state.players.map(p=>`<tr><td><b>${esc(p.name)}</b></td><td>${esc(team(p.team).name)}</td><td>${p.yellow||0}</td><td>${p.red||0}</td><td><span class="tag ${p.status==='Suspendido'?'red':'green'}">${esc(p.status)}</span></td><td><button class="btn small" onclick="editPlayer(${p.id})">✏️</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Agregá jugadores para comenzar.</td></tr>'}</table></div></div>`}
+function registerCard(){if(!state.players.length)return toast('Primero agregá jugadores');const p=state.players[0];const kind=prompt(`Jugador (ID ${p.id}) - tipo: amarilla / roja`,'amarilla');if(!kind)return;if(kind.toLowerCase().startsWith('r'))p.red=(p.red||0)+1;else p.yellow=(p.yellow||0)+1;save();renderPage('discipline')}
+function renderFinances(){
+ const visibleTeams=state.teams.filter(activeCategoryMatches),visibleIds=new Set(visibleTeams.map(t=>String(t.id))),visiblePayments=state.payments.filter(p=>visibleIds.has(String(p.team)));
+ const validPayments=visiblePayments.filter(p=>p.status!=='Anulado');
+ const rec=validPayments.reduce((s,p)=>s+Number(p.amount||0),0);
+ const pend=visibleTeams.reduce((s,t)=>s+teamFinance(t).totalBalance,0);
+ const ins=visibleTeams.reduce((s,t)=>s+Math.max(0,Number(t.registrationTotal??categorySettings(t.category||state.categories[0]||'Libre').registration)||0),0);
+ const insPaid=visibleTeams.reduce((s,t)=>s+teamFinance(t).regPaid,0),insDebt=visibleTeams.reduce((s,t)=>s+teamFinance(t).regBalance,0);
+ const sheetDue=visibleTeams.reduce((s,t)=>s+teamFinance(t).sheetTotal,0),sheetPaid=visibleTeams.reduce((s,t)=>s+teamFinance(t).sheetPaid,0),sheetDebt=visibleTeams.reduce((s,t)=>s+teamFinance(t).sheetBalance,0);
+ const recent=visiblePayments.slice().sort((a,b)=>(String(b.date||'')+String(b.time||'')).localeCompare(String(a.date||'')+String(a.time||''))).slice(0,20);
+ document.getElementById('finances').innerHTML=`<div class="finance-summary-grid">
+ <div class="card finance-summary-card"><div class="label">💰 Recaudado real</div><div class="metric">${money(rec)}</div><div class="tiny">Todos los pagos registrados</div></div>
+ <div class="card finance-summary-card"><div class="label">📝 Inscripciones esperadas</div><div class="metric">${money(ins)}</div><div class="tiny">Pagado ${money(insPaid)} · Pendiente ${money(insDebt)}</div></div>
+ <div class="card finance-summary-card"><div class="label">⚽ Planillas de partidos jugados</div><div class="metric">${money(sheetDue)}</div><div class="tiny">Pagado ${money(sheetPaid)} · Pendiente ${money(sheetDebt)}</div></div>
+ <div class="card finance-summary-card debt"><div class="label">🔴 Deuda total pendiente</div><div class="metric">${money(pend)}</div><div class="tiny">Inscripciones + planillas generadas</div></div>
+ <div class="card finance-summary-card"><div class="label">👥 Equipos</div><div class="metric">${visibleTeams.length}</div><div class="tiny">En la categoría seleccionada</div></div></div>
+ <div class="panel" style="margin-top:14px"><h3>📊 Recaudación y deuda por categoría</h3><div class="finance-category-grid">${state.categories.map(cat=>{const ts=state.teams.filter(t=>t.category===cat),ids=new Set(ts.map(t=>String(t.id))),cr=state.payments.filter(p=>p.status!=='Anulado'&&ids.has(String(p.team))).reduce((a,p)=>a+Number(p.amount||0),0),debt=ts.reduce((a,t)=>a+teamFinance(t).totalBalance,0),expected=ts.reduce((a,t)=>a+Math.max(0,Number(t.registrationTotal??categorySettings(t.category||cat).registration)||0),0);return `<div class="card"><div class="label">${esc(cat)}</div><div class="metric">${money(cr)}</div><div class="tiny">Recaudado · ${ts.length} equipos</div><div class="row"><span>Inscripciones esperadas</span><b>${money(expected)}</b></div><div class="row"><span>Deuda pendiente</span><b class="debt-text">${money(debt)}</b></div></div>`}).join('')}</div></div>
+ <div class="panel" style="margin-top:14px"><div class="toolbar"><div><h3>💰 Cuenta individual por equipo</h3><span class="muted">Cada equipo tiene inscripción y planillas separadas. Las planillas se calculan solo por partidos jugados.</span></div><button class="btn primary" onclick="addPayment()">+ Registrar pago</button></div>
+ <div class="finance-team-list">${visibleTeams.map(t=>{const f=teamFinance(t),s=statusForTeam(t),ps=paymentStatusForTeam(t);return `<article class="finance-team-card"><div class="finance-team-head">${t.logoData?`<img class="team-badge small" src="${t.logoData}" alt="">`:`<span class="team-badge small">⚽</span>`}<div><b>${esc(t.name)}</b><div class="muted">${esc(t.category)}</div></div><span class="tag ${ps.color}">${ps.label}</span></div><div class="finance-breakdown"><div class="finance-line"><span>Inscripción total</span><b>${money(f.regTotal)}</b></div><div class="finance-line"><span>Inscripción pagada</span><b class="paid-text">${money(f.regPaid)}</b></div><div class="finance-line balance"><span>Inscripción pendiente</span><b>${money(f.regBalance)}</b></div><div class="finance-line"><span>Planillas · ${f.matchesDue} partido(s) jugados</span><b>${money(f.sheetTotal)}</b></div><div class="finance-line"><span>Planillas pagadas</span><b class="paid-text">${money(f.sheetPaid)}</b></div><div class="finance-line balance"><span>Planillas pendientes</span><b>${money(f.sheetBalance)}</b></div><div class="finance-total"><span>Total pagado</span><b>${money(f.regPaid+f.sheetPaid)}</b></div><div class="finance-total due"><span>DEUDA TOTAL</span><b>${money(f.regBalance+f.sheetBalance)}</b></div></div><div class="tiny finance-due-date">Vencimiento: ${esc(statusDetailForTeam(t))} · ${esc(s[0])} ${esc(s[1])}</div><div class="actions finance-actions"><button class="btn small" onclick="addPayment(${t.id})">+ Registrar pago</button><button class="btn small" onclick="openTeamFinance(${t.id})">Historial</button><button class="btn small green" onclick="shareFinance(${t.id})">WhatsApp</button></div></article>`}).join('')||'<div class="empty">Primero agregá equipos.</div>'}</div></div>
+ <div class="panel" style="margin-top:14px"><div class="toolbar"><h3>📅 Historial general de pagos</h3><button class="btn" onclick="openPaymentCalendar()">Ver calendario</button></div>${recent.length?recent.map(p=>`<div class="row"><span><b>${esc(team(p.team).name)}</b><br><span class="muted">${esc(p.type)} · ${esc(p.method)} · ${esc(p.date)} ${esc(p.time||'')}</span><br><span class="muted">${esc(p.note||'')} · ${esc(p.status||'Registrado')}</span></span><span><b class="tag ${p.status==='Anulado'?'red':'green'}">${money(p.amount)}</b><br><button class="btn small" onclick="editPayment(${p.id})">Editar</button> <button class="btn small danger" onclick="annulPayment(${p.id})">Anular</button></span></div>`).join(''):'<div class="empty">Todavía no hay pagos.</div>'}</div>`;
+}
+function addPayment(teamId){if(!state.teams.length)return toast('No hay equipos');paymentForm(null,teamId||state.teams[0].id)}
+function paymentBalanceInfo(teamId,type,paymentId){
+ const t=team(teamId);if(!t)return {total:0,paid:0,balance:0};
+ const cfg=categorySettings(t.category||state.categories[0]||'Libre');
+ const relevant=state.payments.filter(p=>p.team==teamId&&p.status!=='Anulado'&&p.id!=paymentId&&p.type===type);
+ const paid=relevant.reduce((s,p)=>s+Number(p.amount||0),0);
+ let total=0;
+ if(type==='Inscripción')total=Math.max(0,Number(t.registrationTotal??cfg.registration)||0);
+ else if(type==='Planilla'){
+   const played=state.matches.filter(m=>m.status==='played'&&(m.home==teamId||m.away==teamId)).length;
+   total=played*Math.max(0,Number(cfg.sheet)||0);
+ }
+ return {total,paid,balance:Math.max(0,total-paid)};
+}
+function refreshPaymentBalancePreview(paymentId){
+ const teamId=Number(document.getElementById('payTeam')?.value),type=document.getElementById('payType')?.value;
+ const amount=Number(document.getElementById('payAmount')?.value||0),box=document.getElementById('payBalancePreview'),saveBtn=document.getElementById('paySaveBtn');
+ if(!box)return;
+ if(!['Inscripción','Planilla'].includes(type)){box.innerHTML='';if(saveBtn)saveBtn.disabled=false;return}
+ const f=paymentBalanceInfo(teamId,type,paymentId),excess=amount-f.balance;
+ box.innerHTML=`<div class="notice" style="margin-top:10px"><b>${type==='Inscripción'?'Inscripción':'Planillas de partidos jugados'}</b><div class="row"><span>Total correspondiente</span><b>${money(f.total)}</b></div><div class="row"><span>Pagado anteriormente</span><b>${money(f.paid)}</b></div><div class="row"><span>Saldo pendiente</span><b>${money(f.balance)}</b></div>${type==='Planilla'&&f.total===0?`<p style="color:#ffca70;font-weight:800;margin:8px 0 0">ℹ️ Todavía no hay partidos finalizados registrados para este equipo. La planilla se genera al guardar el resultado de un partido jugado.</p>`:amount>0&&excess>0.000001?`<p style="color:#ff6477;font-weight:800;margin:8px 0 0">⚠️ El importe supera el saldo por ${money(excess)}. Corregí el monto para poder guardarlo.</p>`:`<p style="color:#8ef5ae;font-weight:700;margin:8px 0 0">${amount>0?'Saldo luego de este pago: '+money(Math.max(0,f.balance-amount)):'Ingresá el importe que recibiste.'}</p>`}</div>`;
+ if(saveBtn)saveBtn.disabled=amount>f.balance+0.000001&&amount>0;
+}
+function paymentForm(paymentId,teamId){
+ const old=paymentId?state.payments.find(p=>p.id==paymentId):null;
+ const p=old||{team:teamId||state.teams[0]?.id,amount:'',type:'Inscripción',method:'Efectivo',date:new Date().toISOString().slice(0,10),time:new Date().toTimeString().slice(0,5),note:''};
+ showModal(`<h3>${old?'Editar movimiento de pago':'Registrar pago'}</h3><div class="form"><label>Equipo<select id="payTeam">${state.teams.map(t=>`<option value="${t.id}" ${String(t.id)===String(p.team)?'selected':''}>${esc(t.name)}</option>`).join('')}</select></label><label>Concepto<select id="payType">${['Inscripción','Planilla','Multa','Otro'].map(x=>`<option ${p.type===x?'selected':''}>${x}</option>`).join('')}</select></label><label>Importe ($)<input id="payAmount" type="number" min="0.01" step="0.01" value="${esc(p.amount)}"></label><div id="payBalancePreview" class="full"></div><label>Medio de pago<select id="payMethod">${['Efectivo','Transferencia bancaria','Mercado Pago','Otro'].map(x=>`<option ${p.method===x?'selected':''}>${x}</option>`).join('')}</select></label><label>Fecha del pago<input id="payDate" type="date" value="${esc(p.date)}"></label><label>Hora del pago<input id="payTime" type="time" value="${esc(p.time||'')}"></label><label class="full">Comprobante / observación<input id="payNote" value="${esc(p.note||'')}" placeholder="Opcional"></label></div><div class="modalfoot"><button class="btn" onclick="closeModal()">Cancelar</button><button id="paySaveBtn" class="btn primary" onclick="savePayment(${paymentId||0})">Guardar pago</button></div>`);
+ document.getElementById('payTeam').addEventListener('change',()=>refreshPaymentBalancePreview(paymentId));
+ document.getElementById('payType').addEventListener('change',()=>refreshPaymentBalancePreview(paymentId));
+ document.getElementById('payAmount').addEventListener('input',()=>refreshPaymentBalancePreview(paymentId));
+ refreshPaymentBalancePreview(paymentId);
+}
+function savePayment(paymentId){const teamId=+document.getElementById('payTeam').value,amount=Number(document.getElementById('payAmount').value),type=document.getElementById('payType').value;const t=team(teamId);if(!t||!t.id)return toast('Seleccioná un equipo');if(!(amount>0))return toast('El importe debe ser mayor que cero');if(type==='Inscripción'||type==='Planilla'){const cfg=categorySettings(t.category||state.categories[0]||'Libre');const activePayments=state.payments.filter(p=>p.team==teamId&&p.status!=='Anulado'&&p.id!=paymentId);let total=0,paid=0;if(type==='Inscripción'){total=Math.max(0,Number(t.registrationTotal??cfg.registration)||0);paid=activePayments.filter(p=>p.type==='Inscripción').reduce((s,p)=>s+Number(p.amount||0),0)}else{const played=state.matches.filter(m=>m.status==='played'&&(m.home==teamId||m.away==teamId)).length;total=played*Math.max(0,Number(cfg.sheet)||0);paid=activePayments.filter(p=>p.type==='Planilla').reduce((s,p)=>s+Number(p.amount||0),0)}const balance=Math.max(0,total-paid);if(amount>balance+0.000001){const excess=amount-balance;alert('⚠️ ¡ATENCIÓN! EL PAGO SUPERA LA DEUDA\n\nConcepto: '+type+'\nSaldo pendiente: '+money(balance)+'\nImporte ingresado: '+money(amount)+'\nExcedente: '+money(excess)+'\n\nNo se registró el pago. Corroborá el importe recibido y corregilo antes de continuar.');return}}const item={id:paymentId||Date.now(),team:teamId,type,amount,method:document.getElementById('payMethod').value,date:document.getElementById('payDate').value||new Date().toISOString().slice(0,10),time:document.getElementById('payTime').value||'',note:document.getElementById('payNote').value.trim(),status:'Registrado',updatedAt:new Date().toISOString()};const i=state.payments.findIndex(p=>p.id==paymentId);state.paymentAudit=state.paymentAudit||[];if(i>=0){state.paymentAudit.push({at:new Date().toISOString(),action:'Corrección de pago',previous:{...state.payments[i]},updated:{...item}});item.createdAt=state.payments[i].createdAt||state.payments[i].date;item.status='Corregido';state.payments[i]=item}else{item.createdAt=new Date().toISOString();state.payments.push(item);state.paymentAudit.push({at:new Date().toISOString(),action:'Pago registrado',updated:{...item}})}state.history.push({at:new Date().toISOString(),action:paymentId?'Pago corregido':'Pago registrado',payment:item.id});save();closeModal();renderPage('finances');toast('Pago guardado; saldo recalculado')}
+function editPayment(id){paymentForm(id)}
+function annulPayment(id){const p=state.payments.find(x=>x.id==id);if(!p)return;const reason=prompt('Motivo de anulación (queda registrado en el historial):');if(reason===null)return;state.paymentAudit=state.paymentAudit||[];state.paymentAudit.push({at:new Date().toISOString(),action:'Pago anulado',previous:{...p},reason});p.status='Anulado';p.note=[p.note,`ANULADO: ${reason}`].filter(Boolean).join(' · ');p.annulledAt=new Date().toISOString();save();renderPage('finances');toast('Movimiento anulado; no se cuenta en los saldos')}
+function openTeamFinance(id){const t=team(id),f=teamFinance(t),s=statusForTeam(t);const history=state.payments.filter(p=>p.team==id).slice().sort((a,b)=>(String(b.date||'')+String(b.time||'')).localeCompare(String(a.date||'')+String(a.time||'')));showModal(`<h3>Finanzas · ${esc(t.name)}</h3><div class="cards" style="grid-template-columns:repeat(2,1fr)"><div class="card"><div class="label">Inscripción pendiente</div><div class="metric">${money(f.regBalance)}</div></div><div class="card"><div class="label">Planillas pendientes</div><div class="metric">${money(f.sheetBalance)}</div></div></div><div class="row"><span>Total adeudado</span><b>${money(f.totalBalance)}</b></div><div class="row"><span>Estado</span><span class="tag ${s[2]}">${s[0]} ${s[1]}</span></div><div class="actions"><button class="btn primary" onclick="closeModal();addPayment(${id})">+ Registrar pago</button><button class="btn green" onclick="shareFinance(${id})">📲 WhatsApp al delegado</button></div><h4 style="margin-top:16px">Historial de movimientos</h4>${history.map(p=>`<div class="row"><span><b>${esc(p.type)} · ${money(p.amount)}</b><br><span class="muted">${esc(p.date)} ${esc(p.time||'')} · ${esc(p.method)}</span><br><span class="muted">${esc(p.note||'')} · ${esc(p.status||'Registrado')}</span></span><span><button class="btn small" onclick="closeModal();editPayment(${p.id})">Editar</button><button class="btn small danger" onclick="closeModal();annulPayment(${p.id})">Anular</button></span></div>`).join('')||'<div class="empty">Todavía no hay movimientos para este equipo.</div>'}<h4 style="margin-top:16px">Correcciones / anulaciones registradas</h4>${(state.paymentAudit||[]).filter(a=>(a.previous&&a.previous.team==id)||(a.updated&&a.updated.team==id)).slice().reverse().map(a=>`<div class="row"><span><b>${esc(a.action)}</b><br><span class="muted">${new Date(a.at).toLocaleString('es-AR')}</span><br><span class="muted">${a.previous?`${money(a.previous.amount)} · ${esc(a.previous.type)} → `:''}${a.updated?`${money(a.updated.amount)} · ${esc(a.updated.type)}`:esc(a.reason||'')}</span></span></div>`).join('')||'<div class="muted">Sin correcciones registradas.</div>'}<div class="modalfoot"><button class="btn" onclick="closeModal()">Cerrar</button></div>`)}
+
+function openPaymentCalendar(){const month=new Date().toISOString().slice(0,7);const list=state.payments.filter(p=>p.date.startsWith(month)).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));alert('Pagos de '+month+'\n\n'+(list.length?list.map(p=>`${p.date} ${p.time||''} · ${team(p.team).name} · ${money(p.amount)} · ${p.type}`).join('\n'):'Sin pagos en el mes'))}
+function normalizeWhatsAppPhone(v){let d=String(v||'').replace(/\D/g,'');if(d.startsWith('00'))d=d.slice(2);if(d.startsWith('0'))d=d.slice(1);if(d.startsWith('54')){if(!d.startsWith('549'))d='549'+d.slice(2);return d}if(d.length===10)return '549'+d;return d}
+function financeMessage(t){const f=teamFinance(t),s=statusForTeam(t);const history=f.payments.filter(p=>p.status!=='Anulado').slice().sort((a,b)=>(String(a.date||'')+String(a.time||'')).localeCompare(String(b.date||'')+String(b.time||'')));let msg=`⚽ ${state.config.tournament} · ${state.config.season}\n\n📋 Estado de cuenta: ${t.name}\n\nINSCRIPCIÓN\nTotal: ${money(f.regTotal)}\nPagado: ${money(f.regPaid)}\nPendiente: ${money(f.regBalance)}\n\nPLANILLAS\nPartidos jugados: ${f.matchesDue}\nTotal estimado: ${money(f.sheetTotal)}\nPagado: ${money(f.sheetPaid)}\nPendiente: ${money(f.sheetBalance)}\n\nDEUDA TOTAL: ${money(f.totalBalance)}\nEstado: ${s[1]}\n\nHistorial de pagos:`;msg+=history.length?'\n'+history.map(p=>`• ${p.date} ${p.time||''} · ${p.type} · ${money(p.amount)} · ${p.method}`).join('\n'):'\nTodavía no hay pagos registrados.';msg+='\n\nAnte cualquier consulta, contactá a la organización.';return msg}
+function shareFinance(id){const t=team(id),msg=financeMessage(t);if(t.phone){window.open('https://wa.me/'+normalizeWhatsAppPhone(t.phone)+'?text='+encodeURIComponent(msg),'_blank')}else{showModal(`<h3>WhatsApp del delegado</h3><p>No hay número cargado para ${esc(t.name)}. Podés copiar este mensaje y cargar el contacto en la ficha del equipo.</p><textarea id="financeMsgCopy">${esc(msg)}</textarea><div class="modalfoot"><button class="btn" onclick="closeModal()">Cerrar</button><button class="btn primary" onclick="navigator.clipboard?.writeText(document.getElementById('financeMsgCopy').value);toast('Mensaje copiado')">Copiar mensaje</button></div>`)} }
+function shareStandings(){shareReportPDF('standings')}
+function renderShare(){document.getElementById('share').innerHTML=`<div class="grid3"><div class="panel"><h3>📊 Tabla de posiciones</h3><p class="muted">PDF profesional con puntos, PJ, PG, PE, PP, GF, GC y DG.</p><button class="btn primary" onclick="generateReportPDF('standings')">📄 Crear PDF</button><button class="btn green" onclick="shareReportPDF('standings')">📲 Compartir PDF</button></div><div class="panel"><h3>📅 Próximos partidos</h3><p class="muted">PDF con equipos, fecha, hora, cancha, categoría y fase.</p><button class="btn primary" onclick="generateReportPDF('fixtures')">📄 Crear PDF</button><button class="btn green" onclick="shareReportPDF('fixtures')">📲 Compartir PDF</button></div><div class="panel"><h3>🏆 Informe completo</h3><p class="muted">Tabla, próximos encuentros y últimos resultados en un mismo documento.</p><button class="btn primary" onclick="generateReportPDF('full')">📄 Crear informe PDF</button><button class="btn green" onclick="shareReportPDF('full')">📲 Compartir informe</button></div></div><div class="panel" style="margin-top:14px"><h3>📲 WhatsApp de finanzas por equipo</h3><p class="muted">Para deuda o estado de cuenta individual, entrá en Equipos → Finanzas o Finanzas → Historial → WhatsApp.</p><button class="btn green" onclick="openPage('finances')">Ir a Finanzas</button></div><div class="panel" style="margin-top:14px"><h3>🌐 Portal público</h3><p class="muted">Exportá una página HTML independiente de solo lectura. No es un enlace en vivo ni se actualiza automáticamente al compartirlo.</p><button class="btn" onclick="exportPublic()">Exportar portal HTML</button></div>`}
+function pdfAscii(s){return String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[–—]/g,'-').replace(/[•·]/g,'-').replace(/[^\x20-\x7E]/g,'').replace(/\\/g,'\\\\').replace(/\(/g,'\\(').replace(/\)/g,'\\)')}
+function makePdfBlob(mode){
+const title=state.config.tournament||'Super Liga Estrellas del Este',season=state.config.season||'',W=842,H=595,M=24,usable=W-2*M,objs=[],add=o=>{objs.push(o);return objs.length},catalog=add(''),font=add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),fontB=add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>'),pageIds=[];
+const escPdf=s=>pdfAscii(s).replace(/\\/g,'\\\\').replace(/\(/g,'\\(').replace(/\)/g,'\\)');
+const color=(r,g,b)=>`${r} ${g} ${b}`;
+function rect(x,y,w,h,c){return `${c} rg ${x} ${y} ${w} ${h} re f\n`}
+function txt(x,y,text,size=10,bold=false,c='0.94 0.91 0.98'){return `${c} rg BT /${bold?'F2':'F1'} ${size} Tf ${x} ${y} Td (${escPdf(text)}) Tj ET\n`}
+function newPage(section,sub=''){let a='';a+=rect(0,0,W,H,'0.055 0 0.09');a+=rect(0,H-76,W,76,'0.42 0 0.68');a+=txt(M,H-34,title.toUpperCase().slice(0,48),20,true,'1 1 1');a+=txt(M,H-55,`Temporada ${season}  |  ${section}`,10,false,'1 0.88 1');a+=txt(W-205,H-55,`Emitido ${new Date().toLocaleDateString('es-AR')}`,9,false,'1 1 1');if(sub)a+=txt(M,H-94,sub,11,true,'1 0.82 0.35');a+=txt(M,14,'SUPER LIGA ESTRELLAS DEL ESTE  •  INFORME OFICIAL',8,false,'0.68 0.48 0.78');return {content:a,y:sub?H-124:H-104,section}}
+function finishPage(pg){const stream=`<< /Length ${new TextEncoder().encode(pg.content).length} >>\nstream\n${pg.content}endstream`;const cid=add(stream);const pid=add(`<< /Type /Page /Parent ${'PARENT'} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${font} 0 R /F2 ${fontB} 0 R >> >> /Contents ${cid} 0 R >>`);pageIds.push(pid)}
+function tableHeader(pg,cols,labels){let x=M;pg.content+=rect(M,pg.y-7,usable,27,'0.23 0.05 0.32');labels.forEach((label,i)=>{pg.content+=txt(x+5,pg.y+3,label,11,true,'1 0.84 0.38');x+=cols[i]});pg.y-=27}
+function row(pg,cols,vals,idx,height=32){const bg=idx%2?'0.09 0.025 0.13':'0.12 0.035 0.17';pg.content+=rect(M,pg.y-height+5,usable,height,bg);pg.content+=rect(M,pg.y-height+5,usable,0.7,'0.28 0.12 0.36');let x=M;vals.forEach((v,i)=>{const text=String(v??'');const max=Math.max(8,Math.floor((cols[i]-10)/5.2));const chunks=[];for(let j=0;j<text.length;j+=max)chunks.push(text.slice(j,j+max));chunks.slice(0,2).forEach((ch,k)=>pg.content+=txt(x+5,pg.y-11-k*14,ch,11,i===4||i===6,'0.96 0.94 1'));x+=cols[i]});pg.y-=height}
+function sectionBar(pg,label){pg.content+=rect(M,pg.y-6,usable,22,'0.20 0.055 0.27');pg.content+=txt(M+8,pg.y+1,label,11,true,'0.93 0.62 1');pg.y-=27}
+let activeTable=null;function ensureSpace(pg,h,section,sub=''){if(pg.y-h<35){finishPage(pg);pg=newPage(section,sub);if(activeTable)tableHeader(pg,activeTable.cols,activeTable.labels);return pg}return pg}
+let pg=newPage(mode==='standings'?'TABLA DE POSICIONES':mode==='fixtures'?'PRÓXIMOS PARTIDOS':'INFORME COMPLETO');
+if(mode==='standings'||mode==='full'){sectionBar(pg,'TABLA DE POSICIONES POR GRUPO');const cols=[24,230,38,38,38,38,38,38,45,48],labels=['#','EQUIPO','PJ','PG','PE','PP','GF','GC','DG','PTS'];activeTable={cols,labels};tableHeader(pg,cols,labels);const cats=[...new Set(state.teams.map(t=>t.category||state.categories[0]||'Libre'))],allRows=standings();for(const cat of cats){pg=ensureSpace(pg,50,'TABLA DE POSICIONES');sectionBar(pg,cat);const groups=Object.entries(state.groups||{}).filter(([g,ids])=>ids.some(id=>{const t=team(id);return t.id&&(t.category||state.categories[0]||'Libre')===cat}));if(groups.length){for(const [g,ids] of groups){pg=ensureSpace(pg,38,'TABLA DE POSICIONES');pg.content+=txt(M+3,pg.y-2,g,11,true,'0.89 0.70 1');pg.y-=18;const rows=allRows.filter(x=>ids.includes(x.team.id)&&(x.team.category||state.categories[0]||'Libre')===cat);for(let i=0;i<rows.length;i++){const x=rows[i];pg=ensureSpace(pg,32,'TABLA DE POSICIONES');row(pg,cols,[i+1,x.team.name,x.pj,x.pg,x.pe,x.pp,x.gf,x.gc,(x.gf-x.gc>0?'+':'')+(x.gf-x.gc),x.p],i,30)}pg.y-=7}}else{const rows=allRows.filter(x=>(x.team.category||state.categories[0]||'Libre')===cat);for(let i=0;i<rows.length;i++){const x=rows[i];pg=ensureSpace(pg,32,'TABLA DE POSICIONES');row(pg,cols,[i+1,x.team.name,x.pj,x.pg,x.pe,x.pp,x.gf,x.gc,(x.gf-x.gc>0?'+':'')+(x.gf-x.gc),x.p],i,30)}}pg.y-=7}}
+if(mode==='fixtures'||mode==='full'){activeTable=null;pg=ensureSpace(pg,100,'PRÓXIMOS PARTIDOS');sectionBar(pg,'PRÓXIMOS PARTIDOS');const cols=[82,50,70,78,130,28,130,226];const labels=['FECHA','HORA','CATEGORÍA','FASE','LOCAL','VS','VISITANTE','CANCHA'];activeTable={cols,labels};const next=state.matches.filter(m=>m.status!=='played'&&m.status!=='cancelled').slice().sort((a,b)=>(String(a.date||'9999')+String(a.time||'99:99')).localeCompare(String(b.date||'9999')+String(b.time||'99:99'))||String(a.category||'').localeCompare(String(b.category||''))||Number(a.round||1)-Number(b.round||1));tableHeader(pg,cols,labels);if(!next.length){row(pg,cols,['—','—','—','—','No hay partidos pendientes','—','—','—'],0,34)}else{let idx=0,lastDate='';for(const m of next){const dateKey=m.date||'A confirmar',d=/^\d{4}-\d{2}-\d{2}$/.test(dateKey)?dateKey.split('-').reverse().join('/'):dateKey;if(dateKey!==lastDate){pg=ensureSpace(pg,38,'PRÓXIMOS PARTIDOS');if(lastDate){pg.content+=rect(M,pg.y-7,usable,1,'0.36 0.16 0.45');pg.y-=9}const jornadaLabel=d==='A confirmar'?'A CONFIRMAR':d;pg.content+=txt(M+3,pg.y-2,`JORNADA ${jornadaLabel}`,11,true,'1 0.83 0.36');pg.y-=19;lastDate=dateKey}pg=ensureSpace(pg,43,'PRÓXIMOS PARTIDOS');const phase=m.phase==='groups'?'Grupos':m.phase==='octavos'?'Octavos':m.phase==='quarters'?'Cuartos':m.phase==='semis'?'Semifinal':'Final';const cat=m.category||team(m.home).category||'';row(pg,cols,[d,m.time||'A conf.',cat,phase+(m.group&&m.phase==='groups'?` ${String(m.group).split(' · ').pop()}`:''),team(m.home).name,'VS',team(m.away).name,m.court||'A confirmar'],idx++,42)}}}
+if(mode==='full'){activeTable=null;pg=ensureSpace(pg,80,'ÚLTIMOS RESULTADOS');sectionBar(pg,'ÚLTIMOS RESULTADOS');const cols=[95,210,40,40,210,199],labels=['FECHA','LOCAL','GOLES','GOLES','VISITANTE','CANCHA'];activeTable={cols,labels};tableHeader(pg,cols,labels);const played=state.matches.filter(m=>m.status==='played').slice().reverse().slice(0,30);played.forEach((m,i)=>{pg=ensureSpace(pg,32,'ÚLTIMOS RESULTADOS');row(pg,cols,[m.date||'—',team(m.home).name,m.hg,m.ag,team(m.away).name,m.court||'—'],i,30)})}
+finishPage(pg);const pagesId=add(`<< /Type /Pages /Kids [${pageIds.map(x=>`${x} 0 R`).join(' ')}] /Count ${pageIds.length} >>`);objs[catalog-1]=`<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+// Resolve the parent object references after the pages tree ID is known.
+for(let i=0;i<objs.length;i++)objs[i]=objs[i].replace(/\/Parent PARENT 0 R/g,`/Parent ${pagesId} 0 R`);
+let pdf='%PDF-1.4\n',offsets=[0];objs.forEach((o,i)=>{offsets.push(new TextEncoder().encode(pdf).length);pdf+=`${i+1} 0 obj\n${o}\nendobj\n`});const xref=new TextEncoder().encode(pdf).length;pdf+=`xref\n0 ${objs.length+1}\n0000000000 65535 f \n`;for(let i=1;i<offsets.length;i++)pdf+=String(offsets[i]).padStart(10,'0')+' 00000 n \n';pdf+=`trailer\n<< /Size ${objs.length+1} /Root ${catalog} 0 R >>\nstartxref\n${xref}\n%%EOF`;return new Blob([pdf],{type:'application/pdf'})}
+function reportName(mode){return `Super-Liga-${mode==='standings'?'Tabla-de-Posiciones':mode==='fixtures'?'Proximos-Partidos':'Informe-Completo'}-${state.config.season||'temporada'}.pdf`}
+function generateReportPDF(mode){const blob=makePdfBlob(mode),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=reportName(mode);a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);toast('PDF generado. Revisá Descargas.')}
+async function shareReportPDF(mode){const blob=makePdfBlob(mode),file=new File([blob],reportName(mode),{type:'application/pdf'});try{if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:state.config.tournament,text:mode==='standings'?'Tabla de posiciones':mode==='fixtures'?'Próximos partidos':'Informe completo del campeonato'});return}}catch(e){if(e.name==='AbortError')return}const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);toast('El navegador no permitió compartir el PDF directamente. Se descargó; adjuntalo en WhatsApp.')}
+function exportPublic(){const html=`<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#07110b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Super Liga">
+<link rel="apple-touch-icon" href="icon-180.png"><title>${esc(state.config.tournament)}</title><style>body{font-family:Arial;background:#08000f;color:#fff;padding:20px}h1{color:#e37aff}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #43205d;text-align:left}th{color:#d2b5e8}.box{border:1px solid #4b1c69;border-radius:14px;padding:15px;margin:14px 0;background:#160526}.muted{color:#b49fc2}
+/* V28: ajustes exclusivos para la pantalla Fixture y partidos en móviles */
+@media(max-width:760px){
+ .page#matches{min-width:0;width:100%;overflow-x:clip}
+ .page#matches>.panel{width:100%;min-width:0;overflow:hidden;padding:12px}
+ .page#matches .toolbar{display:flex;flex-direction:column;align-items:stretch;gap:10px;width:100%;min-width:0}
+ .page#matches .toolbar>div:first-child{width:100%;min-width:0}
+ .page#matches .toolbar .actions{display:grid;width:100%;min-width:0;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+ .page#matches .toolbar .actions .btn{display:flex;align-items:center;justify-content:center;text-align:center;width:100%;min-width:0;max-width:100%;min-height:46px;padding:9px 7px;font-size:clamp(11px,3.35vw,13px);line-height:1.2;white-space:normal;overflow-wrap:anywhere;word-break:normal}
+ .page#matches .toolbar .actions .btn.primary{grid-column:1/-1;min-height:48px;font-size:14px}
+ .page#matches .phase-tabs{display:flex;flex-wrap:nowrap;justify-content:flex-start;align-items:stretch;gap:6px;width:100%;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;scrollbar-width:thin;padding:2px 1px 9px;margin-bottom:10px}
+ .page#matches .phase-tabs button{flex:0 0 auto;width:auto;min-width:max-content;max-width:none;white-space:nowrap;overflow:visible;text-overflow:clip;padding:10px 12px;font-size:clamp(11px,3.25vw,12px);line-height:1.2}
+ .page#matches .notice{line-height:1.4;overflow-wrap:anywhere}
+ .page#matches .notice+div{min-width:0;max-width:100%}
+}
+@media(max-width:380px){
+ .page#matches .toolbar .actions .btn{font-size:11px;padding:8px 5px}
+ .page#matches .phase-tabs button{padding:9px 10px;font-size:11px}
+}
+
+/* V49: full-bleed sports loading artwork */
+#torneosProSplash{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:0;background:#020604!important;overflow:hidden;opacity:1;visibility:visible;transition:opacity .5s ease,visibility .5s ease}
+#torneosProSplash .splash-art{display:block;width:100%;height:100%;object-fit:contain;object-position:center;background:#020604}
+#torneosProSplash.is-hidden{opacity:0;visibility:hidden;pointer-events:none}
+@media(prefers-reduced-motion:reduce){#torneosProSplash{transition:none}}
+.category-config-card{min-width:0}.category-config-card .toolbar{align-items:center;gap:8px}.category-config-card .tag{white-space:normal}
+</style></head><body><h1>${esc(state.config.tournament)}</h1><p class="muted">Temporada ${esc(state.config.season)} · Portal público</p><div class="box"><h2>Tabla de posiciones</h2><table><tr><th>#</th><th>Equipo</th><th>PJ</th><th>PTS</th><th>DG</th></tr>${standings().map((x,i)=>`<tr><td>${i+1}</td><td>${esc(x.team.name)}</td><td>${x.pj}</td><td>${x.p}</td><td>${x.gf-x.gc}</td></tr>`).join('')}</table></div><div class="box"><h2>Próximos partidos</h2>${state.matches.filter(m=>m.status!=='played').map(m=>`<p>${esc(m.date)} ${esc(m.time)} · ${esc(team(m.home).name)} vs ${esc(team(m.away).name)} · ${esc(m.court)}</p>`).join('')||'<p>Sin próximos partidos.</p>'}</div></body></html>`;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([html],{type:'text/html'}));a.download='portal-super-liga.html';a.click();toast('Portal público exportado')}
+function renderPublic(){const s=standings();document.getElementById('public').innerHTML=`<div class="portal"><div class="toolbar"><div><h3>🌐 ${esc(state.config.tournament)}</h3><span class="muted">Temporada ${esc(state.config.season)} · Solo lectura</span></div><span class="tag green">PÚBLICO</span></div><h3>📊 Posiciones</h3><div class="tablewrap"><table class="table"><tr><th>#</th><th>Equipo</th><th>PJ</th><th>GF</th><th>DG</th><th>PTS</th></tr>${s.map((x,i)=>`<tr><td>${i+1}</td><td>${esc(x.team.name)}</td><td>${x.pj}</td><td>${x.gf}</td><td>${x.gf-x.gc}</td><td><b>${x.p}</b></td></tr>`).join('')}</table></div><h3 style="margin-top:18px">📅 Próximos partidos</h3>${state.matches.filter(m=>m.status!=='played').slice(0,10).map(m=>`<div class="row"><span><b>${esc(team(m.home).name)}</b> vs <b>${esc(team(m.away).name)}</b></span><span class="muted">${esc(m.date)} · ${esc(m.time)} · ${esc(m.court)}</span></div>`).join('')||'<div class="empty">Sin próximos partidos.</div>'}<div class="hero-actions"><button class="btn primary" onclick="exportPublic()">🔗 Exportar / publicar portal</button><button class="btn green" onclick="shareStandings()">📲 Compartir tabla</button></div></div>`}
+function renderPageNoop(){}
+window.addEventListener('beforeinstallprompt',e=>{window._install=e});
+if('serviceWorker' in navigator && (location.protocol==='https:'||location.hostname==='localhost')){navigator.serviceWorker.register('./sw.js').catch(()=>{})}
+function renderMore(){document.getElementById('more').innerHTML=`<div class="grid3"><div class="panel"><h3>📣 Fixture semanal para delegados</h3><p class="muted">Generá un flyer por categoría y semana con los partidos, horarios, predio y cancha, listo para WhatsApp.</p><button class="btn primary" onclick="openPage('weekly')">Crear flyer semanal</button></div><div class="panel"><h3>🖼️ Flyer individual</h3><p class="muted">Subí una plantilla propia y completá automáticamente escudos, equipos, fecha, hora y predio.</p><button class="btn primary" onclick="openPage('individual')">Crear flyer individual</button></div><div class="panel"><h3>💰 Finanzas</h3><p class="muted">Registrar pagos, corregir movimientos, ver deudas y enviar estado de cuenta por WhatsApp.</p><button class="btn primary" onclick="openPage('finances')">Abrir Finanzas</button></div><div class="panel"><h3>📄 Informes PDF</h3><p class="muted">Tabla de posiciones, próximos partidos e informe completo.</p><button class="btn primary" onclick="openPage('share')">Informes y compartir</button></div><div class="panel"><h3>⚙ Configuración</h3><p class="muted">Categorías, canchas, reglas, puntos y precios.</p><button class="btn" onclick="openPage('config')">Configurar torneo</button></div></div><div class="panel" style="margin-top:14px"><div class="toolbar"><h3>🏆 Temporadas</h3><button class="btn primary" onclick="newSeason()">+ Nueva temporada</button></div><p class="muted">Guardá una temporada anterior y comenzá otra sin perder la información archivada en este dispositivo.</p><div class="actions"><button class="btn" onclick="archiveSeason()">Guardar copia histórica de esta temporada</button><button class="btn" onclick="listSeasonArchives()">Ver temporadas archivadas</button></div></div><div class="panel" style="margin-top:14px"><h3>💾 Mantenimiento</h3><div class="actions"><button class="btn" onclick="backup()">Exportar copia JSON</button><button class="btn" onclick="importBackup()">Importar copia JSON</button><button class="btn danger" onclick="resetFixture()">Borrar fixture y resultados</button><button class="btn danger" onclick="restartChampionship()">Reiniciar campeonato (borrar partidos y pagos)</button></div></div>`}
+const SEASON_KEY='slee_v4_archives';function archives(){try{return JSON.parse(localStorage.getItem(SEASON_KEY)||'[]')}catch(e){return []}}function archiveSeason(){const arr=archives();arr.push({id:Date.now(),name:state.config.tournament,season:state.config.season,archivedAt:new Date().toISOString(),state:JSON.parse(JSON.stringify(state))});localStorage.setItem(SEASON_KEY,JSON.stringify(arr));toast('Temporada archivada en este dispositivo')}
+function listSeasonArchives(){const arr=archives();if(!arr.length)return toast('Todavía no hay temporadas archivadas');showModal(`<h3>Temporadas archivadas</h3>${arr.slice().reverse().map(a=>`<div class="row"><span><b>${esc(a.name)}</b><br><span class="muted">Temporada ${esc(a.season)} · ${new Date(a.archivedAt).toLocaleDateString('es-AR')}</span></span><button class="btn small" onclick="restoreSeasonArchive(${a.id})">Restaurar</button></div>`).join('')}<div class="modalfoot"><button class="btn" onclick="closeModal()">Cerrar</button></div>`)}
+function restoreSeasonArchive(id){const a=archives().find(x=>x.id===id);if(!a)return;if(!confirm('Esto reemplazará el torneo activo por la copia archivada. Exportá una copia antes si querés conservar el estado actual. ¿Continuar?'))return;state=a.state;save();closeModal();renderAll();toast('Temporada archivada restaurada')}
+function newSeason(){if(!confirm('Se guardará una copia de la temporada actual y se creará otra con equipos y categorías, pero sin partidos ni pagos. ¿Continuar?'))return;archiveSeason();const old=state;const next=JSON.parse(JSON.stringify(old));next.config.season=String((Number(old.config.season)||new Date().getFullYear())+1);next.matches=[];next.groups={};next.payments=[];next.paymentAudit=[];next.discipline=[];next.players=(next.players||[]).map(p=>({...p,goals:0,yellow:0,red:0,status:'Activo'}));next.history=[];next.phase='groups';next.phaseData={quarters:[],semis:[],final:null};next.drawConfirmed=false;next.teams=next.teams.map(t=>({...t,dueDate:''}));state=next;save();openPage('config');toast('Nueva temporada creada')}
+function resetFixture(){confirmBox('Reiniciar fixture','Se borrarán los partidos, resultados y grupos. Se conservarán equipos, categorías y pagos. ¿Continuar?',()=>{state.matches=[];state.groups={};state.drawConfirmed=false;state.phase='groups';state.phaseData={octavos:[],quarters:[],semis:[],final:null};save();renderPage('draw');toast('Fixture reiniciado')})}
+
+function restartChampionship(){confirmBox('Reiniciar edición deportiva','Se borrarán partidos, resultados, grupos y datos disciplinarios de esta edición. Se conservarán equipos, categorías, pagos, historial financiero y configuración. Exportá una copia antes de continuar. ¿Reiniciar solo los datos deportivos?',()=>{state.matches=[];state.groups={};state.discipline=[];state.drawConfirmed=false;state.phase='groups';state.phaseData={octavos:[],quarters:[],semis:[],final:null};save();renderPage('dashboard');toast('Edición deportiva reiniciada; pagos e historial conservados')})}
+
+
+const TP_LICENSE_STORAGE='torneos_pro_license_code_v1';
+function tpLicenseMessage(msg,ok=false){const el=document.getElementById('tpLicenseStatus');if(el){el.textContent=msg;el.style.color=ok?'#7df0a5':'#ffd18b'}}
+function tpLicenseShow(msg){const gate=document.getElementById('tpLicenseGate');if(gate)gate.classList.add('tp-show');if(msg)tpLicenseMessage(msg)}
+async function tpLicenseValidate(code){
+ const normalized=String(code||'').trim().toUpperCase();
+ if(!/^SLP-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(normalized))return {ok:false,message:'El código no tiene el formato esperado.'};
+ let response;
+ try{response=await fetch('https://raw.githubusercontent.com/exeandino-gym/Licencias-pro/main/licencias.json?ts='+Date.now(),{cache:'no-store'})}catch(e){return {ok:false,message:'No se pudo conectar para verificar la licencia. Revisá Internet e intentá nuevamente.'}}
+ if(!response.ok)return {ok:false,message:'No se encontró licencias.json en la publicación. Avisale al administrador.'};
+ let records;try{records=await response.json()}catch(e){return {ok:false,message:'El archivo de licencias no tiene un JSON válido.'}}
+ if(!Array.isArray(records))records=records&&Array.isArray(records.licencias)?records.licencias:[];
+ const lic=records.find(x=>String(x.codigo||'').trim().toUpperCase()===normalized&&String(x.app||'').toUpperCase()==='SLP');
+ if(!lic)return {ok:false,message:'Código no encontrado para Super Liga Pro. Revisá que esté cargado correctamente.'};
+ if(String(lic.estado||'').toLowerCase()!=='activo')return {ok:false,message:'Esta licencia está bloqueada. Comunicate con el administrador.'};
+ const expiry=String(lic.vence||'').slice(0,10);
+ if(expiry&&expiry!=='2099-12-31'){
+  const parts=expiry.split('-').map(Number);if(parts.length!==3||!parts[0]||!parts[1]||!parts[2])return {ok:false,message:'La fecha de vencimiento de la licencia no es válida.'};
+  const end=new Date(parts[0],parts[1]-1,parts[2],23,59,59,999);if(Date.now()>end.getTime())return {ok:false,message:'La licencia está vencida. Solicitá la renovación al administrador.'};
+ }
+ return {ok:true,client:String(lic.cliente||'Organizador'),expiry};
+}
+async function tpLicenseGate(){
+ const gate=document.getElementById('tpLicenseGate'),input=document.getElementById('tpLicenseCode'),btn=document.getElementById('tpLicenseActivate');
+ if(!gate||!input||!btn)return false;
+ gate.classList.add('tp-show');
+ const saved=localStorage.getItem(TP_LICENSE_STORAGE)||'';
+ if(saved)input.value=saved;
+ let finish;const done=new Promise(resolve=>finish=resolve);
+ const validate=async()=>{btn.disabled=true;btn.textContent='Verificando…';tpLicenseMessage('Consultando licencia…');const r=await tpLicenseValidate(input.value);btn.disabled=false;btn.textContent='Activar aplicación';if(r.ok){localStorage.setItem(TP_LICENSE_STORAGE,input.value.trim().toUpperCase());tpLicenseMessage('Licencia activa. Bienvenido/a '+r.client+'.',true);gate.classList.remove('tp-show');finish(true);return true;}tpLicenseMessage(r.message);return false;};
+ btn.addEventListener('click',validate);input.addEventListener('keydown',e=>{if(e.key==='Enter')validate()});
+ if(saved){const r=await tpLicenseValidate(saved);if(r.ok){gate.classList.remove('tp-show');return true;}tpLicenseMessage(r.message+' Ingresá un código vigente.');}
+ else tpLicenseMessage('Ingresá tu código de activación.');
+ return await done;
+}
+
+(async function bootTorneosProV109(){
+ await tpLicenseGate();
+ const splashStarted=Date.now(),splash=document.getElementById('torneosProSplash');
+ try{appBrandingDefaults();await tpMigrateBrandingMedia();await tpHydrateCurrentVenue();await tpHydrateBrandingMedia();}
+ catch(e){console.warn('Torneos Pro: error al preparar datos',e)}
+ try{renderAll();save();applyAppBranding();}
+ catch(e){console.error('Torneos Pro: error al iniciar la interfaz',e);if(splash){splash.innerHTML='<div style="max-width:560px;margin:auto;padding:28px;color:#fff;text-align:center"><h2>No se pudo completar el inicio</h2><p>La aplicación detectó un error al cargar la pantalla. Tus datos guardados no se borraron. Copiá este mensaje para soporte y volvé a abrir la versión anterior.</p><small style="opacity:.7">'+String(e&&e.message||e).replace(/[<>]/g,'')+'</small></div>';}}
+ try{if(navigator.storage?.persist)navigator.storage.persist().catch(()=>{})}catch(e){}
+ const remaining=Math.max(0,Math.min(6000,6000-(Date.now()-splashStarted)));
+ setTimeout(()=>{if(splash&&!splash.querySelector('h2'))splash.classList.add('is-hidden')},remaining);
+})();
+function applyReprogram(id){
+ const opts=window._reprogramOptions||[],m=state.matches.find(x=>x.id==id),selected=Number(window._reprogramSelected??0),o=opts[selected];if(!m||!o)return;
+ const cfg=state.config||{},deadline=String(cfg.durationEndDate||'').trim(),start=String(cfg.startDate||'').trim();
+ const isKo=['octavos','quarters','semis','final'].includes(m.phase);if((start&&o.date<start)||(deadline&&o.date>deadline&&!isKo))return toast('La fecha elegida está fuera del plazo permitido. Volvé a buscar turnos disponibles.');
+ const allowedDays=(cfg.days||[]).map(normDay),dayName=normDay(new Date(o.date+'T12:00:00').toLocaleDateString('es-AR',{weekday:'long'}));
+ if(allowedDays.length&&!allowedDays.includes(dayName))return toast('Ese día ya no forma parte de la disponibilidad configurada. Volvé a buscar turnos.');
+ if(!(cfg.times||[]).map(String).includes(String(o.time))||!courtSlots().some(c=>canonicalCourtName(c)===canonicalCourtName(o.court)))return toast('Ese horario o cancha ya no forma parte de la disponibilidad configurada. Volvé a buscar turnos.');
+ const week=isoWeekKey(o.date),sameTeam=x=>[x.home,x.away].some(t=>t==m.home||t==m.away);
+ const atSlot=state.matches.filter(x=>x.id!==m.id&&activeScheduledMatch(x)&&x.date===o.date&&String(x.time||'')===o.time);
+ const courtBusy=atSlot.some(x=>canonicalCourtName(x.court)===canonicalCourtName(o.court));
+ const teamBusy=state.matches.some(x=>x.id!==m.id&&activeScheduledMatch(x)&&sameTeam(x)&&x.date&&isoWeekKey(x.date)===week);
+ if(courtBusy||teamBusy)return toast('Ese turno dejó de estar disponible o uno de los equipos ya juega esa semana. Volvé a buscar turnos libres.');
+ Object.assign(m,{date:o.date,time:o.time,court:o.court});state.matches.sort(compareMatchesChronological);save();closeModal();renderPage('matches');renderPage('weekly');renderPage('config');toast(isKo?'Partido eliminatorio reprogramado. Se conservaron los demás encuentros.':'Partido reprogramado dentro del plazo del campeonato. Los demás partidos no se modificaron.');
+}
+</script>
