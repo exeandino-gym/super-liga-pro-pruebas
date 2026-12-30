@@ -3,7 +3,7 @@ import vm from 'node:vm';
 
 const loader = fs.readFileSync('index.html', 'utf8');
 const source = fs.readFileSync('Torneos_Pro_V110.html');
-const match = loader.match(/<script>([\\s\\S]*?)<\\/script>/i);
+const match = loader.match(/<script>([\s\S]*?)<\/script>/i);
 if (!match) throw new Error('No se encontró el script cargador en index.html');
 
 let rendered = '';
