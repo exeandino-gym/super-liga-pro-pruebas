@@ -26,6 +26,12 @@ jobs:
           test -s Torneos_Pro_V110.html
           test "$(wc -c < Torneos_Pro_V110.html)" -gt 5000000
           rm -rf _source_parts
+      - name: Build ready-to-open staging app
+        run: |
+          node .github/scripts/build-staging.mjs
+          test -s index.html
+          grep -q "license-validate" index.html
+          grep -q "app-sync-staging" index.html
       - name: Configure Pages
         uses: actions/configure-pages@v5
         with:
