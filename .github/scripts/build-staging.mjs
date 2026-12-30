@@ -7,10 +7,10 @@ const match = loader.match(/<script>([\\s\\S]*?)<\\/script>/i);
 if (!match) throw new Error('No se encontró el script cargador en index.html');
 
 let rendered = '';
-let finish;
+let finish, timeout;
 const done = new Promise((resolve, reject) => {
   finish = resolve;
-  setTimeout(() => reject(new Error('El armado de la aplicación superó el tiempo permitido.')), 15000);
+  timeout = setTimeout(() => reject(new Error('El armado de la aplicación superó el tiempo permitido.')), 15000);
 });
 const loadNode = { textContent: '', after() {} };
 const documentMock = {
@@ -37,6 +37,7 @@ const context = {
 };
 vm.runInNewContext(match[1], context, { timeout: 15000 });
 await done;
+clearTimeout(timeout);
 
 if (rendered.length < 5000000) throw new Error('El HTML final quedó incompleto: ' + rendered.length + ' caracteres.');
 if (!rendered.includes("TP_LICENSE_ENDPOINT='https://qjyczsqnyjesytqhhhwv.supabase.co/functions/v1/license-validate'")) throw new Error('Falta la integración de activación.');
