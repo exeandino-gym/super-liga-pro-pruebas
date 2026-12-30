@@ -1,0 +1,37 @@
+name: Publish Super Liga Pro staging
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout staging files
+        uses: actions/checkout@v4
+      - name: Rebuild V110 source file
+        run: |
+          cat _source_parts/part-*.txt > Torneos_Pro_V110.html
+          test -s Torneos_Pro_V110.html
+          test "$(wc -c < Torneos_Pro_V110.html)" -gt 5000000
+          rm -rf _source_parts
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - name: Deploy staging site
+        id: deployment
+        uses: actions/deploy-pages@v4
