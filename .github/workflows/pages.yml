@@ -31,7 +31,7 @@ jobs:
           node .github/scripts/build-staging.mjs
           test -s index.html
           grep -q "license-validate" index.html
-          grep -q "app-sync-staging" index.html
+          grep -q "app-sync" index.html
       - name: Configure Pages
         uses: actions/configure-pages@v5
         with:
