@@ -306,9 +306,8 @@ async function tpLicenseValidate(code){
 async function tpLicenseGate(){
  const gate=document.getElementById('tpLicenseGate'),input=document.getElementById('tpLicenseCode'),btn=document.getElementById('tpLicenseActivate');
  if(!gate||!input||!btn)return false;
- gate.classList.add('tp-show');
  const saved=localStorage.getItem(TP_LICENSE_STORAGE)||'';
- if(saved)input.value=saved;
+ if(saved)input.value=saved;else gate.classList.add('tp-show');
  let finish;const done=new Promise(resolve=>finish=resolve);
  const validate=async()=>{btn.disabled=true;btn.textContent='Verificando…';tpLicenseMessage('Consultando licencia…');const r=await tpLicenseValidate(input.value);btn.disabled=false;btn.textContent='Activar aplicación';if(r.ok){localStorage.setItem(TP_LICENSE_STORAGE,input.value.trim().toUpperCase());tpLicenseMessage('Licencia activa. Bienvenido/a '+r.client+'.',true);gate.classList.remove('tp-show');finish(true);return true;}tpLicenseMessage(r.message);return false;};
  btn.addEventListener('click',validate);input.addEventListener('keydown',e=>{if(e.key==='Enter')validate()});
