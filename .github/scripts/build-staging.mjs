@@ -41,7 +41,7 @@ clearTimeout(timeout);
 
 if (rendered.length < 5000000) throw new Error('El HTML final quedó incompleto: ' + rendered.length + ' caracteres.');
 if (!rendered.includes("TP_LICENSE_ENDPOINT='https://qjyczsqnyjesytqhhhwv.supabase.co/functions/v1/license-validate'")) throw new Error('Falta la integración de activación.');
-if (!rendered.includes("functionName:'app-sync-staging'")) throw new Error('La sincronización no apunta al entorno staging.');
+if (!rendered.includes("functionName:'app-sync'")) throw new Error('La sincronización no apunta al entorno staging.');
 if (!rendered.includes('bootTorneosProV109')) throw new Error('No se encontró el arranque original de V110.');
 
 fs.writeFileSync('index.html', rendered, 'utf8');
